@@ -95,6 +95,11 @@ them. The current firmware calls the same tools directly — see
 [ARCHITECTURE.md](ARCHITECTURE.md#orion-mcp-call-surface) for its full call
 surface (it also uses `set_zones`, the sleep-schedule tools, and `set_away`).
 
+The current Orion MCP requires `device_id` for device state, zone updates, and
+starting or cancelling thermal relief. The firmware takes that value from
+`list_devices`' `devices[].id` and keeps `serial_number` for display.
+See [Orion's MCP tool reference](https://docs.orionsleep.com/mcp/tools).
+
 ### Model translation (isolated in `OrionMcpClient`)
 
 The same translation the hub did is done on-device by the firmware today.
@@ -104,8 +109,8 @@ adapter translated to the device's units at the boundary:
 - **°F ↔ °C** — the API takes Celsius (10–45°C); we convert (`lib/temperature.ts`).
 - **left/right ↔ zone_a/zone_b** — `zone_a` is the RIGHT side, `zone_b` the LEFT,
   so `left → zone_b`, `right → zone_a`.
-- **deviceId = the device `serial_number`** (from `list_devices`). Set your real
-  serial in `DIAL_BINDINGS` for `DEVICE_CLIENT=orion`.
+- The archived hub used the device's `serial_number` as `deviceId` in
+  `DIAL_BINDINGS` for `DEVICE_CLIENT=orion`.
 - **long-press → `start_thermal_relief`** (a heat "boost").
 
 `getStatus` parses `get_device_state` defensively; its exact output field names

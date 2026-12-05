@@ -15,6 +15,7 @@
  * mutex and must not re-lock it.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "freertos/FreeRTOS.h"
@@ -972,7 +973,22 @@ static int16_t s_ui_hold_until[ZONE_COUNT] = { -2, -2 };
 
 /* ---- Orion MCP calls (worker task only) -------------------------------- */
 
-static char s_serial[16];
+// The discovered device ID as a JSON string, including quotes and escaping.
+static char *s_device_id_json;
+
+static bool orion_call_device_tool(const char *tool, const char *fields, char **result)
+{
+    char *args = NULL;
+    if (!s_device_id_json ||
+        asprintf(&args, "{\"device_id\":%s%s%s}", s_device_id_json,
+                 fields ? "," : "", fields ? fields : "") < 0) {
+        ESP_LOGW(TAG, "could not build arguments for %s", tool);
+        return false;
+    }
+    bool ok = dial_mcp_call_tool(tool, args, result);
+    free(args);
+    return ok;
+}
 
 // Set by orion_discover_device: list_devices answered (no transport/auth
 // failure) but the account has no topper registered at all. Distinct from
@@ -1040,10 +1056,8 @@ static bool parse_relief_ack(const char *json, relief_ack_t *out)
 static bool orion_refresh_state(void)
 {
     int64_t started_us = esp_timer_get_time();
-    char args[48];
-    snprintf(args, sizeof(args), "{\"serial\":\"%s\"}", s_serial);
     char *json = NULL;
-    if (!dial_mcp_call_tool("get_device_state", args, &json) || !json) return false;
+    if (!orion_call_device_tool("get_device_state", NULL, &json) || !json) return false;
     cJSON *root = cJSON_Parse(json);
     free(json);
     if (!root) return false;
@@ -1113,11 +1127,11 @@ static bool orion_refresh_state(void)
 
 static bool orion_set_zone(zone_idx_t zone, const char *field_json)
 {
-    char args[96];
-    snprintf(args, sizeof(args), "{\"serial\":\"%s\",\"zone_id\":\"%s\",%s}",
-             s_serial, zone_id_str(zone), field_json);
+    char fields[96];
+    snprintf(fields, sizeof(fields), "\"zone_id\":\"%s\",%s",
+             zone_id_str(zone), field_json);
     char *r = NULL;
-    bool ok = dial_mcp_call_tool("set_zone", args, &r);
+    bool ok = orion_call_device_tool("set_zone", fields, &r);
     if (!ok) ESP_LOGW(TAG, "set_zone %s failed: %s", field_json, dial_mcp_last_error());
     free(r);
     return ok;
@@ -1216,12 +1230,12 @@ typedef struct { zone_idx_t zone; bool heat; int minutes; } boost_args_t;
 static bool orion_boost(void *arg)
 {
     boost_args_t *b = arg;
-    char args[128];
-    snprintf(args, sizeof(args),
-             "{\"serial\":\"%s\",\"type\":\"%s\",\"zones\":[\"%s\"],\"duration_minutes\":%d}",
-             s_serial, b->heat ? "heat" : "cool", zone_id_str(b->zone), b->minutes);
+    char fields[128];
+    snprintf(fields, sizeof(fields),
+             "\"type\":\"%s\",\"zones\":[\"%s\"],\"duration_minutes\":%d",
+             b->heat ? "heat" : "cool", zone_id_str(b->zone), b->minutes);
     char *r = NULL;
-    bool ok = dial_mcp_call_tool("start_thermal_relief", args, &r);
+    bool ok = orion_call_device_tool("start_thermal_relief", fields, &r);
     if (ok && r) commit_relief_response(r);
     else         ESP_LOGW(TAG, "start_thermal_relief failed: %s", dial_mcp_last_error());
     free(r);
@@ -1231,10 +1245,8 @@ static bool orion_boost(void *arg)
 static bool orion_boost_cancel(void *arg)
 {
     (void)arg;
-    char args[48];
-    snprintf(args, sizeof(args), "{\"serial\":\"%s\"}", s_serial);
     char *r = NULL;
-    bool ok = dial_mcp_call_tool("cancel_thermal_relief", args, &r);
+    bool ok = orion_call_device_tool("cancel_thermal_relief", NULL, &r);
     if (ok && r) commit_relief_response(r);
     else         ESP_LOGW(TAG, "cancel_thermal_relief failed: %s", dial_mcp_last_error());
     free(r);
@@ -1257,6 +1269,8 @@ static bool orion_set_away(void *arg)
 
 static bool orion_discover_device(void)
 {
+    cJSON_free(s_device_id_json);
+    s_device_id_json = NULL;
     s_no_orion_devices = false;
     char *devices = NULL;
     if (!dial_mcp_call_tool("list_devices", "{}", &devices) || !devices) return false;
@@ -1265,7 +1279,6 @@ static bool orion_discover_device(void)
     free(devices);
     if (!root) return false;
 
-    bool ok = false;
     cJSON *arr  = cJSON_GetObjectItem(root, "devices");
     cJSON *dev0 = cJSON_IsArray(arr) ? cJSON_GetArrayItem(arr, 0) : NULL;
     if (!dev0 && cJSON_IsArray(arr)) {
@@ -1275,10 +1288,15 @@ static bool orion_discover_device(void)
         s_no_orion_devices = true;
     }
     if (dev0) {
-        cJSON *serial = cJSON_GetObjectItem(dev0, "serial_number");
-        if (serial && serial->valuestring) {
-            strlcpy(s_serial, serial->valuestring, sizeof(s_serial));
-            ok = true;
+        cJSON *device_id = cJSON_GetObjectItem(dev0, "id");
+        const char *id_value = cJSON_GetStringValue(device_id);
+        if (id_value && *id_value) {
+            s_device_id_json = cJSON_PrintUnformatted(device_id);
+        }
+        if (!s_device_id_json) {
+            ESP_LOGW(TAG, "could not read device id from list_devices");
+            cJSON_Delete(root);
+            return false;
         }
         cJSON *tz = cJSON_GetObjectItem(dev0, "timezone");
         if (tz && tz->valuestring)
@@ -1286,7 +1304,8 @@ static bool orion_discover_device(void)
 
         device_identity_t ident = { 0 };
         ident.temp_min_f = ident.temp_max_f = -1;   // set below only if temperature_range parses
-        strlcpy(ident.serial, s_serial, sizeof(ident.serial));
+        const char *serial = cJSON_GetStringValue(cJSON_GetObjectItem(dev0, "serial_number"));
+        if (serial) strlcpy(ident.serial, serial, sizeof(ident.serial));
         cJSON *zn;
         cJSON_ArrayForEach(zn, cJSON_GetObjectItem(dev0, "zones")) {
             cJSON *id = cJSON_GetObjectItem(zn, "id");
@@ -1359,10 +1378,10 @@ static bool orion_discover_device(void)
             }
         }
 
-        if (ok) dial_state_commit(mut_identity, &ident);
+        dial_state_commit(mut_identity, &ident);
     }
     cJSON_Delete(root);
-    return ok;
+    return s_device_id_json != NULL;
 }
 
 // get_sleep_schedules {} returns {schedules: {"<uuid>": [ {day:0-6, bedtime,
