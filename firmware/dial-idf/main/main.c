@@ -973,6 +973,7 @@ static int16_t s_ui_hold_until[ZONE_COUNT] = { -2, -2 };
 /* ---- Orion MCP calls (worker task only) -------------------------------- */
 
 static char s_serial[16];
+static char s_device_id[72];   // list_devices "id" (Orion's get_device_state etc. now want this as device_id)
 
 // Set by orion_discover_device: list_devices answered (no transport/auth
 // failure) but the account has no topper registered at all. Distinct from
@@ -1040,8 +1041,8 @@ static bool parse_relief_ack(const char *json, relief_ack_t *out)
 static bool orion_refresh_state(void)
 {
     int64_t started_us = esp_timer_get_time();
-    char args[48];
-    snprintf(args, sizeof(args), "{\"serial\":\"%s\"}", s_serial);
+    char args[160];
+    snprintf(args, sizeof(args), "{\"device_id\":\"%s\",\"serial\":\"%s\"}", s_device_id, s_serial);
     char *json = NULL;
     if (!dial_mcp_call_tool("get_device_state", args, &json) || !json) return false;
     cJSON *root = cJSON_Parse(json);
@@ -1113,9 +1114,9 @@ static bool orion_refresh_state(void)
 
 static bool orion_set_zone(zone_idx_t zone, const char *field_json)
 {
-    char args[96];
-    snprintf(args, sizeof(args), "{\"serial\":\"%s\",\"zone_id\":\"%s\",%s}",
-             s_serial, zone_id_str(zone), field_json);
+    char args[224];
+    snprintf(args, sizeof(args), "{\"device_id\":\"%s\",\"serial\":\"%s\",\"zone_id\":\"%s\",%s}",
+             s_device_id, s_serial, zone_id_str(zone), field_json);
     char *r = NULL;
     bool ok = dial_mcp_call_tool("set_zone", args, &r);
     if (!ok) ESP_LOGW(TAG, "set_zone %s failed: %s", field_json, dial_mcp_last_error());
@@ -1216,10 +1217,10 @@ typedef struct { zone_idx_t zone; bool heat; int minutes; } boost_args_t;
 static bool orion_boost(void *arg)
 {
     boost_args_t *b = arg;
-    char args[128];
+    char args[256];
     snprintf(args, sizeof(args),
-             "{\"serial\":\"%s\",\"type\":\"%s\",\"zones\":[\"%s\"],\"duration_minutes\":%d}",
-             s_serial, b->heat ? "heat" : "cool", zone_id_str(b->zone), b->minutes);
+             "{\"device_id\":\"%s\",\"serial\":\"%s\",\"type\":\"%s\",\"zones\":[\"%s\"],\"duration_minutes\":%d}",
+             s_device_id, s_serial, b->heat ? "heat" : "cool", zone_id_str(b->zone), b->minutes);
     char *r = NULL;
     bool ok = dial_mcp_call_tool("start_thermal_relief", args, &r);
     if (ok && r) commit_relief_response(r);
@@ -1231,8 +1232,8 @@ static bool orion_boost(void *arg)
 static bool orion_boost_cancel(void *arg)
 {
     (void)arg;
-    char args[48];
-    snprintf(args, sizeof(args), "{\"serial\":\"%s\"}", s_serial);
+    char args[160];
+    snprintf(args, sizeof(args), "{\"device_id\":\"%s\",\"serial\":\"%s\"}", s_device_id, s_serial);
     char *r = NULL;
     bool ok = dial_mcp_call_tool("cancel_thermal_relief", args, &r);
     if (ok && r) commit_relief_response(r);
@@ -1280,6 +1281,14 @@ static bool orion_discover_device(void)
             strlcpy(s_serial, serial->valuestring, sizeof(s_serial));
             ok = true;
         }
+        cJSON *did = cJSON_GetObjectItem(dev0, "id");
+        if (cJSON_IsString(did) && did->valuestring)
+            strlcpy(s_device_id, did->valuestring, sizeof(s_device_id));
+        else if (cJSON_IsNumber(did))
+            snprintf(s_device_id, sizeof(s_device_id), "%lld", (long long)did->valuedouble);
+        else
+            strlcpy(s_device_id, s_serial, sizeof(s_device_id));   // older servers: fall back to serial
+        ESP_LOGI(TAG, "orion device: serial=%s id=%s", s_serial, s_device_id);
         cJSON *tz = cJSON_GetObjectItem(dev0, "timezone");
         if (tz && tz->valuestring)
             dial_time_set_iana_tz(tz->valuestring);
